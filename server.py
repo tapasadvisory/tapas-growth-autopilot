@@ -69,7 +69,7 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
-from services import tapas_organic_growth
+from services import tapas_organic_growth, growth_lab
 from services.publishing_diagnostics import diagnostics, validate_payload, PublicationOutcomeUnknown
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
@@ -2571,6 +2571,22 @@ async def safe_auto_publish():
         await run_auto_publish_cycle()
     except Exception:
         pass
+
+
+class GrowthLabRequest(BaseModel):
+    as_of: str = Field(min_length=10, max_length=10)
+    records: list[dict] = Field(max_length=500)
+
+
+@app.post("/api/organic-growth/lab")
+async def organic_growth_lab(payload: GrowthLabRequest):
+    try:
+        owners = {p: tapas_organic_growth.configured_owner(p) for p in ("linkedin", "youtube")}
+        result = growth_lab.analyze(payload.records, payload.as_of, owners)
+        result["review_calendar"] = growth_lab.calendar(payload.as_of)
+        return result
+    except (ValueError, TypeError, KeyError, OverflowError):
+        raise HTTPException(422, "Invalid growth lab input: check format, dates, source and metrics")
 
 
 @app.get("/api/organic-growth/status")
