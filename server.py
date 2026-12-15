@@ -69,7 +69,7 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
-from services import tapas_organic_growth, growth_lab
+from services import tapas_organic_growth, growth_lab, growth_research
 from services.publishing_diagnostics import diagnostics, validate_payload, PublicationOutcomeUnknown
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
@@ -2587,6 +2587,55 @@ async def organic_growth_lab(payload: GrowthLabRequest):
         return result
     except (ValueError, TypeError, KeyError, OverflowError):
         raise HTTPException(422, "Invalid growth lab input: check format, dates, source and metrics")
+
+
+class GrowthResearchRequest(BaseModel):
+    video_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class GrowthExperimentRequest(BaseModel):
+    variants: list[dict] = Field(min_length=2, max_length=10)
+
+
+@app.post("/api/organic-growth/research/youtube")
+async def growth_research_youtube(payload: GrowthResearchRequest):
+    if os.getenv("TAPAS_YOUTUBE_RESEARCH_ENABLED", "").strip().lower() != "true":
+        raise HTTPException(403, "Research disabled; operator must enable after checking quota.")
+    owner = tapas_organic_growth.configured_owner("youtube")
+    connection = get_connection("youtube") or {}
+    if not owner or connection.get("status") != "connected" or connection.get("account_id") != owner:
+        raise HTTPException(403, "Configured Tapas YouTube connection required.")
+    if not set((connection.get("scopes") or "").split()) & {"https://www.googleapis.com/auth/youtube.readonly", "https://www.googleapis.com/auth/youtube", "https://www.googleapis.com/auth/youtube.force-ssl"}:
+        raise HTTPException(403, "YouTube read scope required.")
+    try:
+        ids = growth_research.video_ids(payload.video_ids)
+    except ValueError:
+        raise HTTPException(422, "Enter 1 to 50 valid YouTube video IDs.")
+    # Explicit requests only; cap to one batch per UTC minute in the shared DB.
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS growth_research_quota (minute TEXT PRIMARY KEY)")
+        minute = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+        cur = conn.execute("INSERT OR IGNORE INTO growth_research_quota VALUES(?)", (minute,))
+        if not cur.rowcount:
+            raise HTTPException(429, "Research batch limit reached; retry next minute.")
+        conn.execute("DELETE FROM growth_research_quota WHERE minute < ?", (minute,))
+    token, active = await access_token("youtube")
+    if active.get("account_id") != owner:
+        raise HTTPException(403, "Tapas account identity changed.")
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+            records = await growth_research.read_public_videos(client, token, ids)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        raise HTTPException(502, "YouTube research unavailable; check permissions and quota.")
+    return {"records": records, "note": "Public records only. Confirm format before cohort analysis. Quota is consumed; no provider write."}
+
+
+@app.post("/api/organic-growth/experiment")
+async def growth_experiment(payload: GrowthExperimentRequest):
+    try:
+        return growth_research.experiment(payload.variants)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        raise HTTPException(422, "Invalid experiment inputs.")
 
 
 @app.get("/api/organic-growth/status")
