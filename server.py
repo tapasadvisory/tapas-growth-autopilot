@@ -69,6 +69,7 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
+from services import tapas_organic_growth
 from services.publishing_diagnostics import diagnostics, validate_payload, PublicationOutcomeUnknown
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
@@ -1775,6 +1776,17 @@ async def detect_youtube_publications(collect_only: bool = False):
             "published_at": snip.get("publishedAt"),
             "content_hash": None,
         })
+    # Reuse the authorized upload listing; verify public/processed status and owner.
+    owner = tapas_organic_growth.configured_owner("youtube")
+    if owner and items[0].get("id") == owner and pubs and not collect_only:
+        try:
+            details = await http_json("GET", "https://www.googleapis.com/youtube/v3/videos",
+                headers=headers, params={"part":"snippet,status,statistics","id":",".join(p["external_id"] for p in pubs)})
+            with db() as conn:
+                for video in details.get("items") or []:
+                    tapas_organic_growth.persist(conn, tapas_organic_growth.youtube_record(video, owner))
+        except Exception as exc:
+            log.warning("Organic YouTube read failed: %s", type(exc).__name__)
     return pubs if collect_only else await _register_many(pubs)
 
 
@@ -1803,6 +1815,11 @@ async def detect_linkedin_publications() -> dict:
                           "Reading own posts requires the r_member_social permission, "
                           "which the connected app does not currently hold."}
     pubs = []
+    owner = tapas_organic_growth.configured_owner("linkedin")
+    if owner and owner == member:
+        with db() as conn:
+            for entry in data.get("elements") or []:
+                tapas_organic_growth.persist(conn, tapas_organic_growth.linkedin_record(entry, owner))
     for entry in data.get("elements") or []:
         post_id = entry.get("id") or entry.get("urn") or ""
         commentary = ((entry.get("commentary") or ""))[:6000]
@@ -2554,6 +2571,13 @@ async def safe_auto_publish():
         await run_auto_publish_cycle()
     except Exception:
         pass
+
+
+@app.get("/api/organic-growth/status")
+async def organic_growth_status():
+    with db() as conn:
+        records = tapas_organic_growth.status(conn)
+    return {"records": records, "configured": {p: bool(tapas_organic_growth.configured_owner(p)) for p in ("linkedin","youtube")}, "paid_promotion_enabled": False, "note": "Read-only provider evidence; review tasks do not publish or generate engagement."}
 
 
 @app.get("/api/autopublish/status")
