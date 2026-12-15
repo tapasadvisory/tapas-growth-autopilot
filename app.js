@@ -249,8 +249,9 @@
       Promise.all([apiCall("/organic-growth/status"),apiCall("/autopublish/status")]).then(([d,p])=>{
         el.textContent="";
         const config=document.createElement("p");
-        config.textContent="Configured: "+JSON.stringify(d.configured)+" | Paid promotion: disabled";
+        config.textContent="Configured: "+JSON.stringify(d.configured)+" | Paid promotion: disabled | Automatic distribution: "+(d.dispatch_enabled?(d.dispatch_dry_run?"dry run":"opted in"):"disabled");
         el.appendChild(config);
+        const dispatch=document.createElement("pre");dispatch.style.whiteSpace="pre-wrap";dispatch.textContent=JSON.stringify(d.dispatch||[],null,2);el.appendChild(dispatch);
         const diag=document.createElement("pre");diag.style.whiteSpace="pre-wrap";diag.textContent=JSON.stringify(p.provider_diagnostics||{},null,2);el.appendChild(diag);
         (d.records||[]).forEach(record=>{
           const article=document.createElement("article");

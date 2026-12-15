@@ -17,14 +17,19 @@ def youtube_record(item, owner):
     if not owner or snippet.get("channelId") != owner or status.get("privacyStatus") != "public" or status.get("uploadStatus") != "processed" or not isinstance(pid, str) or not re.fullmatch(r"[A-Za-z0-9_-]{11}", pid):
         return None
     views = (item.get("statistics") or {}).get("viewCount")
-    return dict(provider="youtube", post_id=pid, owner=owner, url="https://www.youtube.com/watch?v="+pid, title=str(snippet.get("title") or "")[:100], description=str(snippet.get("description") or "")[:5000], views=int(views) if isinstance(views,str) and views.isascii() and views.isdigit() and len(views)<20 else None)
+    return dict(provider="youtube", post_id=pid, owner=owner, url="https://www.youtube.com/watch?v="+pid, published_at=snippet.get("publishedAt"), title=str(snippet.get("title") or "")[:100], description=str(snippet.get("description") or "")[:5000], views=int(views) if isinstance(views,str) and views.isascii() and views.isdigit() and len(views)<20 else None)
 
 def linkedin_record(item, owner):
     pid = item.get("id") or item.get("urn") or ""
     if not owner or item.get("author") != "urn:li:person:"+owner or item.get("visibility") != "PUBLIC" or item.get("lifecycleState") != "PUBLISHED" or item.get("adContext") or not isinstance(pid,str) or not re.fullmatch(r"urn:li:(share|ugcPost):[0-9]+",pid):
         return None
     text = str(item.get("commentary") or "")[:3000]
-    return dict(provider="linkedin", post_id=pid, owner=owner, url="https://www.linkedin.com/feed/update/"+pid+"/", title=text.split("\n")[0][:120], description=text, views=None)
+    timestamp = item.get("publishedAt") or item.get("createdAt")
+    try:
+        published_at = datetime.fromtimestamp(timestamp / 1000, timezone.utc).isoformat() if type(timestamp) is int else None
+    except (ValueError, OverflowError, OSError):
+        published_at = None
+    return dict(provider="linkedin", published_at=published_at, post_id=pid, owner=owner, url="https://www.linkedin.com/feed/update/"+pid+"/", title=text.split("\n")[0][:120], description=text, views=None)
 
 def package(record):
     provider = record["provider"]

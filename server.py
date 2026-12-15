@@ -69,7 +69,7 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
-from services import tapas_organic_growth, growth_lab, growth_research
+from services import tapas_organic_growth, growth_lab, growth_research, organic_dispatch
 from services.publishing_diagnostics import diagnostics, validate_payload, PublicationOutcomeUnknown
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
@@ -1782,9 +1782,12 @@ async def detect_youtube_publications(collect_only: bool = False):
         try:
             details = await http_json("GET", "https://www.googleapis.com/youtube/v3/videos",
                 headers=headers, params={"part":"snippet,status,statistics","id":",".join(p["external_id"] for p in pubs)})
-            with db() as conn:
-                for video in details.get("items") or []:
-                    tapas_organic_growth.persist(conn, tapas_organic_growth.youtube_record(video, owner))
+            for video in details.get("items") or []:
+                record = tapas_organic_growth.youtube_record(video, owner)
+                with db() as conn:
+                    saved = tapas_organic_growth.persist(conn, record)
+                if saved:
+                    await organic_dispatch.execute(record, db, _send_organic_distribution)
         except Exception as exc:
             log.warning("Organic YouTube read failed: %s", type(exc).__name__)
     return pubs if collect_only else await _register_many(pubs)
@@ -1817,9 +1820,12 @@ async def detect_linkedin_publications() -> dict:
     pubs = []
     owner = tapas_organic_growth.configured_owner("linkedin")
     if owner and owner == member:
-        with db() as conn:
-            for entry in data.get("elements") or []:
-                tapas_organic_growth.persist(conn, tapas_organic_growth.linkedin_record(entry, owner))
+        for entry in data.get("elements") or []:
+            record = tapas_organic_growth.linkedin_record(entry, owner)
+            with db() as conn:
+                saved = tapas_organic_growth.persist(conn, record)
+            if saved:
+                await organic_dispatch.execute(record, db, _send_organic_distribution)
     for entry in data.get("elements") or []:
         post_id = entry.get("id") or entry.get("urn") or ""
         commentary = ((entry.get("commentary") or ""))[:6000]
@@ -2333,6 +2339,50 @@ async def _publish_bluesky(text: str) -> dict:
             "url": f"https://bsky.app/profile/{handle}/post/{rkey}" if rkey else None}
 
 
+async def _send_organic_distribution(job: dict) -> dict:
+    """Standing opt-in policy only; identity and scope checked before any write."""
+    from services.owned_channel_publisher import publish_owned, THREADS_ROOT
+    p, owner = job["target"], job["target_owner"]
+    required = {"linkedin": "w_member_social", "threads": "threads_content_publish", "facebook": "pages_manage_posts"}[p]
+    connection = get_connection(p) or {}
+    if connection.get("status") != "connected" or str(connection.get("account_id") or "") != owner or required not in publish_engine._scopes_of(connection):
+        raise organic_dispatch.Blocked("target_connection_identity_or_scope")
+    try:
+        token, active = await access_token(p)
+    except Exception:
+        raise organic_dispatch.Blocked("target_token_unavailable")
+    if str(active.get("account_id") or "") != owner or required not in publish_engine._scopes_of(active):
+        raise organic_dispatch.Blocked("target_connection_changed")
+    headers = {"Authorization": f"Bearer {token}"}
+    if p == "linkedin":
+        headers.update({"Linkedin-Version": LINKEDIN_VERSION, "X-Restli-Protocol-Version": "2.0.0"})
+        identity_url, field = "https://api.linkedin.com/v2/userinfo", "sub"
+    elif p == "threads":
+        identity_url, field = f"{THREADS_ROOT}/me", "id"
+    else:
+        identity_url, field = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me", "id"
+    async with httpx.AsyncClient(timeout=35, follow_redirects=False) as client:
+        try:
+            response = await client.get(identity_url, headers=headers, params={"fields":"id"} if p != "linkedin" else None)
+            response.raise_for_status()
+            if str(response.json().get(field) or "") != owner:
+                raise ValueError("identity mismatch")
+        except Exception:
+            raise organic_dispatch.Blocked("target_identity_not_verified")
+        if not organic_dispatch.enabled(os.environ) or organic_dispatch.dry_run(os.environ) or publish_engine.auto_publish_dry_run() or not publish_engine.auto_publish_enabled():
+            raise organic_dispatch.Blocked("global_or_distribution_kill_switch")
+        if os.getenv(organic_dispatch.OWNER_KEYS[p], "").strip() != owner or p not in os.getenv("TAPAS_AUTO_AMPLIFY_TARGETS", "").lower().replace(",", " ").split():
+            raise organic_dispatch.Blocked("target_policy_changed")
+        if p == "linkedin":
+            body = {"author": f"urn:li:person:{owner}", "commentary": job["text"], "visibility": "PUBLIC",
+                    "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [], "thirdPartyDistributionChannels": []},
+                    "lifecycleState": "PUBLISHED", "isReshareDisabledByAuthor": False}
+            response = await client.post("https://api.linkedin.com/rest/posts", headers=headers, json=body)
+            response.raise_for_status()
+            return {"post_id": response.headers.get("x-restli-id")}
+        return await publish_owned(client, p, token, owner, job["text"], {})
+
+
 async def _publish_via_provider(provider: str, text: str, payload: dict | None = None) -> dict:
     """Approved publishing seam. Extra payload used for owned media accounts."""
     if provider in {"youtube", "instagram", "threads", "facebook"}:
@@ -2642,7 +2692,8 @@ async def growth_experiment(payload: GrowthExperimentRequest):
 async def organic_growth_status():
     with db() as conn:
         records = tapas_organic_growth.status(conn)
-    return {"records": records, "configured": {p: bool(tapas_organic_growth.configured_owner(p)) for p in ("linkedin","youtube")}, "paid_promotion_enabled": False, "note": "Read-only provider evidence; review tasks do not publish or generate engagement."}
+        dispatch = organic_dispatch.status(conn)
+    return {"dispatch": dispatch, "dispatch_enabled": organic_dispatch.enabled(os.environ), "dispatch_dry_run": organic_dispatch.dry_run(os.environ), "records": records, "configured": {p: bool(tapas_organic_growth.configured_owner(p)) for p in ("linkedin","youtube")}, "paid_promotion_enabled": False, "note": "Read-only provider evidence; review tasks do not publish or generate engagement."}
 
 
 @app.get("/api/autopublish/status")
