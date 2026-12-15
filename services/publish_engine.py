@@ -57,9 +57,6 @@ YOUTUBE_UPLOAD_SCOPE = "https://www.googleapis.com/auth/youtube.upload"
 # recorded on the item and in the audit log. YouTube is scope-blocked,
 # not connection-blocked — the distinction matters and is kept.
 STATIC_BLOCKED_REASONS = {
-    "youtube": ("missing_scope: the connected Google account does not hold "
-                "https://www.googleapis.com/auth/youtube.upload; uploads are "
-                "never attempted by this backend."),
     "mastodon": ("not_connected_on_this_backend: Mastodon completes only via "
                  "the parked PC bridge (VM-side app registration hangs); no "
                  "Mastodon connection exists on this backend."),
@@ -220,7 +217,11 @@ def provider_readiness(connections: Mapping[str, dict | None],
         out[provider] = {"status": "blocked", "reason": reason, "detail": reason}
 
     youtube = connections.get("youtube")
-    if youtube and youtube.get("status") == "connected" and YOUTUBE_UPLOAD_SCOPE in _scopes_of(youtube):
+    if not youtube or youtube.get("status") != "connected":
+        out["youtube"] = {"status": "blocked", "reason": "not_connected", "detail": "Connect YouTube."}
+    elif YOUTUBE_UPLOAD_SCOPE not in _scopes_of(youtube):
+        out["youtube"] = {"status": "blocked", "reason": "missing_scope: " + YOUTUBE_UPLOAD_SCOPE, "missing_scopes": [YOUTUBE_UPLOAD_SCOPE], "detail": "Reconnect Google with upload consent."}
+    else:
         out["youtube"] = {"status": "ready", "reason": None,
                           "detail": "Authorized uploads via youtube.upload; requires approved local video."}
 

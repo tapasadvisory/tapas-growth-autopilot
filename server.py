@@ -69,6 +69,7 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
+from services.publishing_diagnostics import diagnostics, validate_payload, PublicationOutcomeUnknown
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
 
@@ -2149,6 +2150,11 @@ async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
             raise HTTPException(404, "Approval item not found.")
         if row["status"] != "pending_approval":
             raise HTTPException(409, f"Approval item is already {row['status']}.")
+        if decision == "approve" and row["action_type"] == "publish_post" and row["platform"].strip().lower() in {"linkedin", "youtube"}:
+            try:
+                validate_payload(row["platform"].strip().lower(), json.loads(row["payload_json"]))
+            except Exception:
+                raise HTTPException(422, "Invalid publication payload")
         conn.execute(
             "UPDATE approval_queue SET status=?,approved_by=?,approved_at=?,decision_notes=? WHERE id=?",
             (new_status, payload.actor, iso(), payload.notes, approval_id),
@@ -2257,8 +2263,10 @@ async def _publish_linkedin(text: str) -> dict:
         resp = await client.post("https://api.linkedin.com/rest/posts", headers=headers, json=body)
     if resp.status_code >= 400:
         raise HTTPException(resp.status_code,
-                            f"LinkedIn posts create refused (HTTP {resp.status_code}): {resp.text[:300]}")
+                            f"LinkedIn posts create refused (HTTP {resp.status_code})")
     post_urn = resp.headers.get("x-restli-id") or ""
+    if not post_urn:
+        raise PublicationOutcomeUnknown("Missing LinkedIn post identifier")
     return {"post_id": post_urn or None,
             "url": f"https://www.linkedin.com/feed/update/{post_urn}/" if post_urn else None}
 
@@ -2408,6 +2416,15 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
         return "skipped"
     attempts = attempts_done + 1
     text = classified["text"]
+    if provider in {"linkedin", "youtube"}:
+        try:
+            validate_payload(provider, payload)
+        except Exception:
+            _record_execution(approval_id, "blocked_payload", {"provider": provider, "status": "blocked_payload", "reason": "invalid_payload", "dry_run": dry_run}, "autopublish.blocked", "blocked_payload", {"provider": provider})
+            return "blocked_payload"
+        if attempts_done and not dry_run:
+            _record_execution(approval_id, "reconciliation_required", {"provider": provider, "status": "reconciliation_required", "reason": "prior_attempt", "dry_run": False}, "autopublish.reconciliation", "reconciliation_required", {"provider": provider})
+            return "reconciliation_required"
     try:
         if dry_run:
             result = {"post_id": f"dry-run-{approval_id}", "url": None, "dry_run": True}
@@ -2423,11 +2440,14 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
             else:
                 result = await _publish_via_provider(provider, text)
     except HTTPException as exc:
-        error = f"HTTP {exc.status_code}: {str(exc.detail)[:300]}"
-    except Exception as exc:  # noqa: BLE001 - every failure must be audited, none may kill the cycle
-        error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        error = f"HTTP {exc.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        error = type(exc).__name__
     else:
         error = None
+    if provider in {"linkedin", "youtube"} and not dry_run and (error is not None or not result.get("post_id")):
+        _record_execution(approval_id, "reconciliation_required", {"provider": provider, "status": "reconciliation_required", "last_error": error or "missing_identifier", "attempted_at": iso(), "attempts": attempts, "dry_run": False}, "autopublish.reconciliation", "reconciliation_required", {"provider": provider})
+        return "reconciliation_required"
     if error is None:
         _record_execution(
             approval_id, publish_engine.STATUS_EXECUTED,
@@ -2504,7 +2524,7 @@ async def run_auto_publish_cycle() -> dict:
         "ran_at": iso(), "enabled": publish_engine.auto_publish_enabled(),
         "dry_run": publish_engine.auto_publish_dry_run(),
         "executed": 0, "blocked_scope": 0, "failed": 0, "retry_scheduled": 0,
-        "expired": 0, "skipped": 0,
+        "expired": 0, "skipped": 0, "blocked_payload": 0, "reconciliation_required": 0,
     }
     if not summary["enabled"]:
         summary["status"] = "disabled"
@@ -2542,12 +2562,17 @@ async def autopublish_status():
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status, COUNT(*) AS n FROM approval_queue WHERE action_type=? GROUP BY status",
             (publish_engine.PUBLISH_ACTION_TYPE,))}
+        connections = {r["provider"]: dict(r) for r in conn.execute("SELECT provider,status,scopes,account_id FROM connections")}
+        rows = [dict(r) for r in conn.execute("SELECT id,action_type,platform,status,payload_json FROM approval_queue WHERE action_type=?", (publish_engine.PUBLISH_ACTION_TYPE,))]
+    readiness = _autopublish_readiness()
     return {
         "enabled": publish_engine.auto_publish_enabled(),
         "dry_run": publish_engine.auto_publish_dry_run(),
         "interval_minutes": _autopublish_interval_minutes(),
         "max_attempts": publish_engine.max_attempts(),
-        "providers": _autopublish_readiness(),
+        "providers": readiness,
+        "provider_diagnostics": diagnostics(connections, rows, readiness),
+        "paid_promotion_enabled": False,
         "publish_items_by_status": counts,
         "last_cycle": _LAST_AUTOPUBLISH_CYCLE,
     }
