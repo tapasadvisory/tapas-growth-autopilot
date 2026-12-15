@@ -3,7 +3,7 @@ import json
 import os
 import re
 from datetime import datetime, timezone
-from hashlib import sha256
+from services.organic_content_optimizer import optimize, measured_change
 
 def configured_owner(provider):
     key = {"youtube": "TAPAS_YOUTUBE_CHANNEL_ID", "linkedin": "TAPAS_LINKEDIN_MEMBER_ID"}.get(provider)
@@ -37,7 +37,7 @@ def package(record):
         tasks += ["thumbnail_review", "retention_review", "linkedin_companion_draft"]
     else:
         tasks += ["hook_review", "youtube_companion_outline"]
-    return {"keyword_candidates": terms, "keyword_demand": None, "packaging_checks": {"title_present": bool(title.strip()), "description_present": bool(record["description"].strip())}, "tasks": [{"action": t, "status": "review_required"} for t in tasks], "organic_growth": {"provider_reported_views": record["views"], "attribution": "unknown"}, "paid_promotion": False}
+    return {"content_optimization": optimize(record), "keyword_candidates": terms, "keyword_demand": None, "packaging_checks": {"title_present": bool(title.strip()), "description_present": bool(record["description"].strip())}, "tasks": [{"action": t, "status": "review_required"} for t in tasks], "organic_growth": {"provider_reported_views": record["views"], "attribution": "unknown"}, "paid_promotion": False}
 
 def persist(conn, record):
     if not record or not configured_owner(record["provider"]) or configured_owner(record["provider"]) != record["owner"]:
@@ -52,6 +52,17 @@ def persist(conn, record):
         ON CONFLICT(provider,post_id,owner) DO UPDATE SET
         plan_json=excluded.plan_json, observed_at=excluded.observed_at""",
         (record["provider"],record["post_id"],record["owner"],record["url"],json.dumps(plan),now))
+    conn.execute("""CREATE TABLE IF NOT EXISTS tapas_organic_observations (
+        provider TEXT NOT NULL, post_id TEXT NOT NULL, owner TEXT NOT NULL,
+        observed_at TEXT NOT NULL, views INTEGER NOT NULL,
+        PRIMARY KEY(provider,post_id,owner,observed_at))""")
+    if record["provider"] == "youtube" and record["views"] is not None:
+        conn.execute("INSERT OR IGNORE INTO tapas_organic_observations VALUES(?,?,?,?,?)",
+                     (record["provider"],record["post_id"],record["owner"],now,record["views"]))
+        conn.execute("""DELETE FROM tapas_organic_observations WHERE provider=? AND post_id=? AND owner=?
+            AND observed_at NOT IN (SELECT observed_at FROM tapas_organic_observations
+                WHERE provider=? AND post_id=? AND owner=? ORDER BY observed_at DESC LIMIT 100)""",
+            (record["provider"],record["post_id"],record["owner"])*2)
     return True
 
 def status(conn):
@@ -63,5 +74,10 @@ def status(conn):
         if not owner:
             continue
         for row in conn.execute("SELECT provider,post_id,url,plan_json,observed_at FROM tapas_organic_growth WHERE provider=? AND owner=? ORDER BY observed_at DESC LIMIT 100",(provider,owner)):
-            result.append(dict(provider=row[0],post_id=row[1],url=row[2],plan=json.loads(row[3]),observed_at=row[4]))
+            plan = json.loads(row[3])
+            history = []
+            if provider == "youtube" and conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='tapas_organic_observations'").fetchone():
+                history = list(conn.execute("SELECT observed_at,views FROM tapas_organic_observations WHERE provider=? AND post_id=? AND owner=? ORDER BY observed_at",(provider,row[1],owner)))
+            plan["organic_growth"]["observed_change"] = measured_change(history) if plan["organic_growth"]["provider_reported_views"] is not None else None
+            result.append(dict(provider=row[0],post_id=row[1],url=row[2],plan=plan,observed_at=row[4]))
     return result

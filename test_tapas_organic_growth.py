@@ -38,3 +38,15 @@ class OrganicGrowthTests(unittest.TestCase):
         with patch.dict(os.environ,{"TAPAS_ORGANIC_GROWTH_ENABLED":"false"}):
             self.assertFalse(persist(self.conn,youtube_record(self.video(),"owned")))
             self.assertEqual(status(self.conn),[])
+
+    def test_optimizer_and_observations(self):
+        v=self.video()
+        persist(self.conn,youtube_record(v,"owned"))
+        self.assertIsNone(status(self.conn)[0]["plan"]["organic_growth"]["observed_change"])
+        v["statistics"]["viewCount"]="52"
+        persist(self.conn,youtube_record(v,"owned"))
+        plan=status(self.conn)[0]["plan"]
+        self.assertEqual(plan["organic_growth"]["observed_change"]["view_count_change"],10)
+        self.assertEqual(plan["organic_growth"]["observed_change"]["attribution"],"unknown")
+        self.assertIn("ERP transformation",plan["content_optimization"]["drafts"]["companion"]["text"])
+        self.assertEqual(plan["content_optimization"]["drafts"]["companion"]["status"],"review_required")
