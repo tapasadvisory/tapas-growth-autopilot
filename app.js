@@ -205,8 +205,16 @@
     h+='<section class="card" style="margin-top:14px"><div class="card-head"><div><h2>Production readiness gaps</h2><p>Required before real platform operations</p></div></div><div class="card-body">'+activityItem("Add private workspace authentication and a protected backend.","")+activityItem("Implement official OAuth / approved provider connections.","")+activityItem("Connect genuine analytics and metric provenance.","")+activityItem("Add a Gemini model adapter for AI drafting.","")+activityItem("Add authorized discovery and a durable scheduling queue.","")+activityItem("Add audit events, retries, approvals and end-to-end tests.","")+'</div></section>';
     return h;
   }
-  const renderers={dashboard:dashboard,golden:golden,comments:comments,community:community,discovery:discovery,drip:drip,analytics:analytics,connections:connections,settings:settings};
-  const titles={dashboard:"Command centre",golden:"Golden Hour",comments:"Smart Comments",community:"Community Intelligence",discovery:"Auto-Discovery",drip:"Drip Growth",analytics:"Growth Analytics",connections:"Platform connections",settings:"Workspace settings"};
+  function growthlab(){
+    const today=new Date().toISOString().slice(0,10);
+    return pageHead("TAPAS ORGANIC INTELLIGENCE","Growth Lab","Owned-content review and matched-cohort research. No paid promotion or social engagement automation.",'<button class="btn ghost" data-action="growth-lab-load">Refresh owned content</button>')+
+      '<section class="card"><div class="card-body"><h2>Owned publications</h2><p id="growthOwned">Select Refresh owned content to read backend evidence.</p></div></section>'+
+      '<section class="card" style="margin-top:14px"><div class="card-body"><h2>Research and benchmarking</h2><p>Paste normalized, source-reported records as a JSON array. Missing metrics must be null or omitted. Use the same observation date for every record. Imports are not independently authenticated or stored.</p><label>Observation date <input type="date" id="growthDate" value="'+esc(today)+'"></label><textarea id="growthRecords" rows="9" style="display:block;width:100%" placeholder="[]"></textarea><button class="btn primary" data-action="growth-lab-analyze">Analyze imported evidence</button><pre id="growthResult" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></div></section>'+
+      '<section class="card" style="margin-top:14px"><div class="card-body"><h2>YouTube public-video research</h2><p>Enter up to 50 video IDs separated by spaces or commas. Operator must enable research and confirm quota. Classify format before benchmarking.</p><textarea id="growthVideoIds" rows="3" style="width:100%"></textarea><button class="btn ghost" data-action="growth-lab-research">Read public video evidence</button><pre id="growthResearch" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></div></section>'+
+      '<section class="card" style="margin-top:14px"><div class="card-body"><h2>Experiment analysis</h2><p>Import comparable variant counts with name, impressions and clicks. Descriptive results only; no automatic winner.</p><textarea id="growthVariants" rows="5" style="width:100%" placeholder="[]"></textarea><button class="btn ghost" data-action="growth-lab-experiment">Compare variants</button><pre id="growthExperiment" style="white-space:pre-wrap;overflow-wrap:anywhere"></pre></div></section>';
+  }
+  const renderers={growthlab:growthlab,dashboard:dashboard,golden:golden,comments:comments,community:community,discovery:discovery,drip:drip,analytics:analytics,connections:connections,settings:settings};
+  const titles={growthlab:"Growth Lab",dashboard:"Command centre",golden:"Golden Hour",comments:"Smart Comments",community:"Community Intelligence",discovery:"Auto-Discovery",drip:"Drip Growth",analytics:"Growth Analytics",connections:"Platform connections",settings:"Workspace settings"};
   function render(view){
     state.activeView=view||"dashboard";save();
     $$(".nav-item").forEach(b=>b.classList.toggle("active",b.dataset.view===state.activeView));
@@ -235,6 +243,47 @@
     const go=e.target.closest("[data-go]");if(go){render(go.dataset.go);return;}
     const b=e.target.closest("[data-action]");if(!b)return;
     const action=b.dataset.action,id=b.dataset.id;
+    if(action==="growth-lab-load"){
+      const el=$("#growthOwned");
+      el.textContent="Loading read-only evidence...";
+      Promise.all([apiCall("/organic-growth/status"),apiCall("/autopublish/status")]).then(([d,p])=>{
+        el.textContent="";
+        const config=document.createElement("p");
+        config.textContent="Configured: "+JSON.stringify(d.configured)+" | Paid promotion: disabled | Automatic distribution: "+(d.dispatch_enabled?(d.dispatch_dry_run?"dry run":"opted in"):"disabled");
+        el.appendChild(config);
+        const dispatch=document.createElement("pre");dispatch.style.whiteSpace="pre-wrap";dispatch.textContent=JSON.stringify(d.dispatch||[],null,2);el.appendChild(dispatch);
+        const diag=document.createElement("pre");diag.style.whiteSpace="pre-wrap";diag.textContent=JSON.stringify(p.provider_diagnostics||{},null,2);el.appendChild(diag);
+        (d.records||[]).forEach(record=>{
+          const article=document.createElement("article");
+          const heading=document.createElement("b");heading.textContent=record.provider+" | "+record.post_id+" | "+record.observed_at;article.appendChild(heading);
+          const pre=document.createElement("pre");pre.style.whiteSpace="pre-wrap";pre.style.overflowWrap="anywhere";pre.textContent=JSON.stringify(record.plan,null,2);article.appendChild(pre);el.appendChild(article);
+        });
+        if(!(d.records||[]).length){const msg=document.createElement("p");msg.textContent="No verified owned records returned. Check account configuration and native read permissions.";el.appendChild(msg);}
+      }).catch(err=>{el.textContent=err.message;});
+      return;
+    }
+    if(action==="growth-lab-research"){
+      const el=$("#growthResearch");
+      const video_ids=$("#growthVideoIds").value.trim().split(/[\s,]+/).filter(Boolean);
+      apiCall("/organic-growth/research/youtube",{method:"POST",body:JSON.stringify({video_ids})}).then(d=>{el.textContent=JSON.stringify(d,null,2);}).catch(err=>{el.textContent=err.message;});
+      return;
+    }
+    if(action==="growth-lab-experiment"){
+      const el=$("#growthExperiment");
+      try{
+        const variants=JSON.parse($("#growthVariants").value||"[]");
+        apiCall("/organic-growth/experiment",{method:"POST",body:JSON.stringify({variants})}).then(d=>{el.textContent=JSON.stringify(d,null,2);}).catch(err=>{el.textContent=err.message;});
+      }catch(err){el.textContent="Invalid JSON: "+err.message;}
+      return;
+    }
+    if(action==="growth-lab-analyze"){
+      const el=$("#growthResult");
+      try{
+        const records=JSON.parse($("#growthRecords").value||"[]");
+        apiCall("/organic-growth/lab",{method:"POST",body:JSON.stringify({records,as_of:$("#growthDate").value})}).then(d=>{el.textContent=JSON.stringify(d,null,2);}).catch(err=>{el.textContent=err.message;});
+      }catch(err){el.textContent="Invalid JSON: "+err.message;}
+      return;
+    }
     if(action==="export"){exportData();return;}
     if(action==="export-csv"){exportCsv();return;}
     if(action==="stop-monitor"){state.monitor=null;log("Golden Hour timer stopped","Local demo session");save();render("golden");toast("Local timer stopped.");return;}

@@ -69,6 +69,8 @@ if not log.handlers:
     log.addHandler(_handler)
     log.setLevel(_logging.INFO)
 
+from services import tapas_organic_growth, growth_lab, growth_research, organic_dispatch
+from services.publishing_diagnostics import diagnostics, validate_payload, PublicationOutcomeUnknown
 from services.publication_event_webhook import dispatch_publication_event  # noqa: E402
 from services.engagement_intelligence_engine import dispatch_engagement_intelligence  # noqa: E402
 
@@ -1774,6 +1776,20 @@ async def detect_youtube_publications(collect_only: bool = False):
             "published_at": snip.get("publishedAt"),
             "content_hash": None,
         })
+    # Reuse the authorized upload listing; verify public/processed status and owner.
+    owner = tapas_organic_growth.configured_owner("youtube")
+    if owner and items[0].get("id") == owner and pubs and not collect_only:
+        try:
+            details = await http_json("GET", "https://www.googleapis.com/youtube/v3/videos",
+                headers=headers, params={"part":"snippet,status,statistics","id":",".join(p["external_id"] for p in pubs)})
+            for video in details.get("items") or []:
+                record = tapas_organic_growth.youtube_record(video, owner)
+                with db() as conn:
+                    saved = tapas_organic_growth.persist(conn, record)
+                if saved:
+                    await organic_dispatch.execute(record, db, _send_organic_distribution)
+        except Exception as exc:
+            log.warning("Organic YouTube read failed: %s", type(exc).__name__)
     return pubs if collect_only else await _register_many(pubs)
 
 
@@ -1802,6 +1818,14 @@ async def detect_linkedin_publications() -> dict:
                           "Reading own posts requires the r_member_social permission, "
                           "which the connected app does not currently hold."}
     pubs = []
+    owner = tapas_organic_growth.configured_owner("linkedin")
+    if owner and owner == member:
+        for entry in data.get("elements") or []:
+            record = tapas_organic_growth.linkedin_record(entry, owner)
+            with db() as conn:
+                saved = tapas_organic_growth.persist(conn, record)
+            if saved:
+                await organic_dispatch.execute(record, db, _send_organic_distribution)
     for entry in data.get("elements") or []:
         post_id = entry.get("id") or entry.get("urn") or ""
         commentary = ((entry.get("commentary") or ""))[:6000]
@@ -2149,6 +2173,11 @@ async def approvals_action(approval_id: int, payload: ApprovalActionRequest):
             raise HTTPException(404, "Approval item not found.")
         if row["status"] != "pending_approval":
             raise HTTPException(409, f"Approval item is already {row['status']}.")
+        if decision == "approve" and row["action_type"] == "publish_post" and row["platform"].strip().lower() in {"linkedin", "youtube"}:
+            try:
+                validate_payload(row["platform"].strip().lower(), json.loads(row["payload_json"]))
+            except Exception:
+                raise HTTPException(422, "Invalid publication payload")
         conn.execute(
             "UPDATE approval_queue SET status=?,approved_by=?,approved_at=?,decision_notes=? WHERE id=?",
             (new_status, payload.actor, iso(), payload.notes, approval_id),
@@ -2257,8 +2286,10 @@ async def _publish_linkedin(text: str) -> dict:
         resp = await client.post("https://api.linkedin.com/rest/posts", headers=headers, json=body)
     if resp.status_code >= 400:
         raise HTTPException(resp.status_code,
-                            f"LinkedIn posts create refused (HTTP {resp.status_code}): {resp.text[:300]}")
+                            f"LinkedIn posts create refused (HTTP {resp.status_code})")
     post_urn = resp.headers.get("x-restli-id") or ""
+    if not post_urn:
+        raise PublicationOutcomeUnknown("Missing LinkedIn post identifier")
     return {"post_id": post_urn or None,
             "url": f"https://www.linkedin.com/feed/update/{post_urn}/" if post_urn else None}
 
@@ -2306,6 +2337,50 @@ async def _publish_bluesky(text: str) -> dict:
     rkey = uri.rsplit("/", 1)[-1] if uri else ""
     return {"post_id": uri or None,
             "url": f"https://bsky.app/profile/{handle}/post/{rkey}" if rkey else None}
+
+
+async def _send_organic_distribution(job: dict) -> dict:
+    """Standing opt-in policy only; identity and scope checked before any write."""
+    from services.owned_channel_publisher import publish_owned, THREADS_ROOT
+    p, owner = job["target"], job["target_owner"]
+    required = {"linkedin": "w_member_social", "threads": "threads_content_publish", "facebook": "pages_manage_posts"}[p]
+    connection = get_connection(p) or {}
+    if connection.get("status") != "connected" or str(connection.get("account_id") or "") != owner or required not in publish_engine._scopes_of(connection):
+        raise organic_dispatch.Blocked("target_connection_identity_or_scope")
+    try:
+        token, active = await access_token(p)
+    except Exception:
+        raise organic_dispatch.Blocked("target_token_unavailable")
+    if str(active.get("account_id") or "") != owner or required not in publish_engine._scopes_of(active):
+        raise organic_dispatch.Blocked("target_connection_changed")
+    headers = {"Authorization": f"Bearer {token}"}
+    if p == "linkedin":
+        headers.update({"Linkedin-Version": LINKEDIN_VERSION, "X-Restli-Protocol-Version": "2.0.0"})
+        identity_url, field = "https://api.linkedin.com/v2/userinfo", "sub"
+    elif p == "threads":
+        identity_url, field = f"{THREADS_ROOT}/me", "id"
+    else:
+        identity_url, field = f"https://graph.facebook.com/{GRAPH_API_VERSION}/me", "id"
+    async with httpx.AsyncClient(timeout=35, follow_redirects=False) as client:
+        try:
+            response = await client.get(identity_url, headers=headers, params={"fields":"id"} if p != "linkedin" else None)
+            response.raise_for_status()
+            if str(response.json().get(field) or "") != owner:
+                raise ValueError("identity mismatch")
+        except Exception:
+            raise organic_dispatch.Blocked("target_identity_not_verified")
+        if not organic_dispatch.enabled(os.environ) or organic_dispatch.dry_run(os.environ) or publish_engine.auto_publish_dry_run() or not publish_engine.auto_publish_enabled():
+            raise organic_dispatch.Blocked("global_or_distribution_kill_switch")
+        if os.getenv(organic_dispatch.OWNER_KEYS[p], "").strip() != owner or p not in os.getenv("TAPAS_AUTO_AMPLIFY_TARGETS", "").lower().replace(",", " ").split():
+            raise organic_dispatch.Blocked("target_policy_changed")
+        if p == "linkedin":
+            body = {"author": f"urn:li:person:{owner}", "commentary": job["text"], "visibility": "PUBLIC",
+                    "distribution": {"feedDistribution": "MAIN_FEED", "targetEntities": [], "thirdPartyDistributionChannels": []},
+                    "lifecycleState": "PUBLISHED", "isReshareDisabledByAuthor": False}
+            response = await client.post("https://api.linkedin.com/rest/posts", headers=headers, json=body)
+            response.raise_for_status()
+            return {"post_id": response.headers.get("x-restli-id")}
+        return await publish_owned(client, p, token, owner, job["text"], {})
 
 
 async def _publish_via_provider(provider: str, text: str, payload: dict | None = None) -> dict:
@@ -2408,6 +2483,15 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
         return "skipped"
     attempts = attempts_done + 1
     text = classified["text"]
+    if provider in {"linkedin", "youtube"}:
+        try:
+            validate_payload(provider, payload)
+        except Exception:
+            _record_execution(approval_id, "blocked_payload", {"provider": provider, "status": "blocked_payload", "reason": "invalid_payload", "dry_run": dry_run}, "autopublish.blocked", "blocked_payload", {"provider": provider})
+            return "blocked_payload"
+        if attempts_done and not dry_run:
+            _record_execution(approval_id, "reconciliation_required", {"provider": provider, "status": "reconciliation_required", "reason": "prior_attempt", "dry_run": False}, "autopublish.reconciliation", "reconciliation_required", {"provider": provider})
+            return "reconciliation_required"
     try:
         if dry_run:
             result = {"post_id": f"dry-run-{approval_id}", "url": None, "dry_run": True}
@@ -2423,11 +2507,14 @@ async def _process_approved_item(row: dict, readiness: dict, dry_run: bool) -> s
             else:
                 result = await _publish_via_provider(provider, text)
     except HTTPException as exc:
-        error = f"HTTP {exc.status_code}: {str(exc.detail)[:300]}"
-    except Exception as exc:  # noqa: BLE001 - every failure must be audited, none may kill the cycle
-        error = f"{type(exc).__name__}: {str(exc)[:300]}"
+        error = f"HTTP {exc.status_code}"
+    except Exception as exc:  # noqa: BLE001
+        error = type(exc).__name__
     else:
         error = None
+    if provider in {"linkedin", "youtube"} and not dry_run and (error is not None or not result.get("post_id")):
+        _record_execution(approval_id, "reconciliation_required", {"provider": provider, "status": "reconciliation_required", "last_error": error or "missing_identifier", "attempted_at": iso(), "attempts": attempts, "dry_run": False}, "autopublish.reconciliation", "reconciliation_required", {"provider": provider})
+        return "reconciliation_required"
     if error is None:
         _record_execution(
             approval_id, publish_engine.STATUS_EXECUTED,
@@ -2504,7 +2591,7 @@ async def run_auto_publish_cycle() -> dict:
         "ran_at": iso(), "enabled": publish_engine.auto_publish_enabled(),
         "dry_run": publish_engine.auto_publish_dry_run(),
         "executed": 0, "blocked_scope": 0, "failed": 0, "retry_scheduled": 0,
-        "expired": 0, "skipped": 0,
+        "expired": 0, "skipped": 0, "blocked_payload": 0, "reconciliation_required": 0,
     }
     if not summary["enabled"]:
         summary["status"] = "disabled"
@@ -2536,18 +2623,96 @@ async def safe_auto_publish():
         pass
 
 
+class GrowthLabRequest(BaseModel):
+    as_of: str = Field(min_length=10, max_length=10)
+    records: list[dict] = Field(max_length=500)
+
+
+@app.post("/api/organic-growth/lab")
+async def organic_growth_lab(payload: GrowthLabRequest):
+    try:
+        owners = {p: tapas_organic_growth.configured_owner(p) for p in ("linkedin", "youtube")}
+        result = growth_lab.analyze(payload.records, payload.as_of, owners)
+        result["review_calendar"] = growth_lab.calendar(payload.as_of)
+        return result
+    except (ValueError, TypeError, KeyError, OverflowError):
+        raise HTTPException(422, "Invalid growth lab input: check format, dates, source and metrics")
+
+
+class GrowthResearchRequest(BaseModel):
+    video_ids: list[str] = Field(min_length=1, max_length=50)
+
+
+class GrowthExperimentRequest(BaseModel):
+    variants: list[dict] = Field(min_length=2, max_length=10)
+
+
+@app.post("/api/organic-growth/research/youtube")
+async def growth_research_youtube(payload: GrowthResearchRequest):
+    if os.getenv("TAPAS_YOUTUBE_RESEARCH_ENABLED", "").strip().lower() != "true":
+        raise HTTPException(403, "Research disabled; operator must enable after checking quota.")
+    owner = tapas_organic_growth.configured_owner("youtube")
+    connection = get_connection("youtube") or {}
+    if not owner or connection.get("status") != "connected" or connection.get("account_id") != owner:
+        raise HTTPException(403, "Configured Tapas YouTube connection required.")
+    if not set((connection.get("scopes") or "").split()) & {"https://www.googleapis.com/auth/youtube.readonly", "https://www.googleapis.com/auth/youtube", "https://www.googleapis.com/auth/youtube.force-ssl"}:
+        raise HTTPException(403, "YouTube read scope required.")
+    try:
+        ids = growth_research.video_ids(payload.video_ids)
+    except ValueError:
+        raise HTTPException(422, "Enter 1 to 50 valid YouTube video IDs.")
+    # Explicit requests only; cap to one batch per UTC minute in the shared DB.
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS growth_research_quota (minute TEXT PRIMARY KEY)")
+        minute = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M")
+        cur = conn.execute("INSERT OR IGNORE INTO growth_research_quota VALUES(?)", (minute,))
+        if not cur.rowcount:
+            raise HTTPException(429, "Research batch limit reached; retry next minute.")
+        conn.execute("DELETE FROM growth_research_quota WHERE minute < ?", (minute,))
+    token, active = await access_token("youtube")
+    if active.get("account_id") != owner:
+        raise HTTPException(403, "Tapas account identity changed.")
+    try:
+        async with httpx.AsyncClient(timeout=20, follow_redirects=False) as client:
+            records = await growth_research.read_public_videos(client, token, ids)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        raise HTTPException(502, "YouTube research unavailable; check permissions and quota.")
+    return {"records": records, "note": "Public records only. Confirm format before cohort analysis. Quota is consumed; no provider write."}
+
+
+@app.post("/api/organic-growth/experiment")
+async def growth_experiment(payload: GrowthExperimentRequest):
+    try:
+        return growth_research.experiment(payload.variants)
+    except (ValueError, TypeError, KeyError, OverflowError):
+        raise HTTPException(422, "Invalid experiment inputs.")
+
+
+@app.get("/api/organic-growth/status")
+async def organic_growth_status():
+    with db() as conn:
+        records = tapas_organic_growth.status(conn)
+        dispatch = organic_dispatch.status(conn)
+    return {"dispatch": dispatch, "dispatch_enabled": organic_dispatch.enabled(os.environ), "dispatch_dry_run": organic_dispatch.dry_run(os.environ), "records": records, "configured": {p: bool(tapas_organic_growth.configured_owner(p)) for p in ("linkedin","youtube")}, "paid_promotion_enabled": False, "note": "Read-only provider evidence; review tasks do not publish or generate engagement."}
+
+
 @app.get("/api/autopublish/status")
 async def autopublish_status():
     with db() as conn:
         counts = {r["status"]: r["n"] for r in conn.execute(
             "SELECT status, COUNT(*) AS n FROM approval_queue WHERE action_type=? GROUP BY status",
             (publish_engine.PUBLISH_ACTION_TYPE,))}
+        connections = {r["provider"]: dict(r) for r in conn.execute("SELECT provider,status,scopes,account_id FROM connections")}
+        rows = [dict(r) for r in conn.execute("SELECT id,action_type,platform,status,payload_json FROM approval_queue WHERE action_type=?", (publish_engine.PUBLISH_ACTION_TYPE,))]
+    readiness = _autopublish_readiness()
     return {
         "enabled": publish_engine.auto_publish_enabled(),
         "dry_run": publish_engine.auto_publish_dry_run(),
         "interval_minutes": _autopublish_interval_minutes(),
         "max_attempts": publish_engine.max_attempts(),
-        "providers": _autopublish_readiness(),
+        "providers": readiness,
+        "provider_diagnostics": diagnostics(connections, rows, readiness),
+        "paid_promotion_enabled": False,
         "publish_items_by_status": counts,
         "last_cycle": _LAST_AUTOPUBLISH_CYCLE,
     }
